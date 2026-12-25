@@ -1,18 +1,17 @@
+import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import numpy as np
-from .components import TextEncoder, PointNetPlusPlus, PoseNet
+from scipy.spatial.transform import Rotation as R
 
+from .components import PointNetPlusPlus, PoseNet, TextEncoder
+from .weights_init import weights_init
 
 text_encoder = TextEncoder(device=torch.device('cuda'))
 
 
-# Linear noise scheduler
 def linear_diffusion_schedule(betas, T):
-    """_summary_
-    Linear cheduling for sampling in training.
-    """
+    """Coefficients of the diffusion with a linear noise schedule."""
     beta_t = (betas[1] - betas[0]) * torch.arange(0, T + 1, dtype=torch.float32) / T + betas[0]
     sqrt_beta_t = torch.sqrt(beta_t)
     alpha_t = 1 - beta_t
@@ -24,7 +23,7 @@ def linear_diffusion_schedule(betas, T):
 
     sqrtmab = torch.sqrt(1 - alphabar_t)
     mab_over_sqrtmab_inv = (1 - alpha_t) / sqrtmab
-    
+
     return {
         "alpha_t": alpha_t,  # \alpha_t
         "oneover_sqrta": oneover_sqrta,  # 1/\sqrt{\alpha_t}
@@ -36,101 +35,116 @@ def linear_diffusion_schedule(betas, T):
     }
 
 
-# Main network for affordance detection and pose generation
 class DetectionDiffusion(nn.Module):
-    def __init__(self, betas, n_T, device, background_text, drop_prob=0.1):
-        """_summary_
+    """Detect the affordance region of an object, and generate gripper poses for the affordance with a diffusion model.
 
-        Args:
-            drop_prob: probability to drop the conditions
+        - Point clouds are centered, but not rescaled, because the size of the gripper is fixed.
+        - The diffusion works on vectors of size 9: the first two columns of the rotation matrix and the scaled translation.
+        - A training batch consists of objects, each with all its affordances and poses.
+
+    Inputs and outputs are in the original coordinate frame of the object.
+    """
+    def __init__(self, betas=(1e-4, 0.02), n_T=1000, background_text='none', drop_prob=0.1, translation_scale=0.1):
         """
-        super(DetectionDiffusion, self).__init__()
-        self.posenet = PoseNet()
+        Args:
+            betas: first and last noise level of the diffusion
+            n_T: number of diffusion steps
+            background_text: text for the points outside of the affordance region
+            drop_prob: probability to drop the conditions
+            translation_scale: typical distance (m) of the grippers to the object center, which is mapped to 1
+        """
+        super().__init__()
         self.pointnetplusplus = PointNetPlusPlus()
-        
+        self.pointnetplusplus.apply(weights_init)
+        self.posenet = PoseNet()
         self.logit_scale = nn.Parameter(torch.ones([]) * np.log(1 / 0.07))
 
-        # Register_buffer allows accessing dictionary, e.g. can access self.sqrtab later
+        # Available as attributes, e.g. self.sqrtab
         for k, v in linear_diffusion_schedule(betas, n_T).items():
             self.register_buffer(k, v)
 
         self.n_T = n_T
-        self.device = device
         self.background_text = background_text
         self.drop_prob = drop_prob
-        self.loss_mse = nn.MSELoss()
+        self.translation_scale = translation_scale
 
-    def forward(self, xyz, text, affordance_label, g):
-        """_summary_
-        This method is used in training, so samples _ts and noise randomly.
+    def encode(self, xyz, fps_idx=None):
+        """Return the point-wise features, the point cloud representations and the centers of the objects."""
+        center = xyz.mean(dim=1)    # size [B, 3]
+        point_features, c = self.pointnetplusplus(xyz - center[:, None], fps_idx)
+        return point_features, c, center
+
+    def affordance_log_prob(self, point_features, foreground_text_features):
+        """Return the log-probabilities of [background, affordance] for each point, size [P, 2, 2048]."""
+        background_text_features = text_encoder([self.background_text]).expand_as(foreground_text_features)
+        text_features = torch.stack((background_text_features, foreground_text_features), dim=1)    # size [P, 2, 512]
+        logits = self.logit_scale * F.normalize(text_features, dim=2) @ F.normalize(point_features, dim=1)
+        return F.log_softmax(logits, dim=1)
+
+    def forward(self, xyz, object_index, text, affordance_label, poses, fps_idx=None):
+        """Compute the losses for B objects with P object-affordance pairs and N poses per pair.
+
+        Args:
+            xyz: point clouds, size [B, 2048, 3]
+            object_index: the object of each pair, size [P]
+            text: the affordance of each pair, P strings
+            affordance_label: size [P, 2048]
+            poses: homogeneous transformations, size [P, N, 4, 4]
         """
-        B = xyz.shape[0]    # xyz's size [B, 3, 2048]
-        point_features, c = self.pointnetplusplus(xyz) # point_features' size [B, 512, 2048], c'size [B, 1024]
-        with torch.no_grad():
-            foreground_text_features = text_encoder(text)   # size [B, 512]
-            background_text_features = text_encoder([self.background_text] * B)
-        text_features = torch.cat((background_text_features.unsqueeze(1), \
-            foreground_text_features.unsqueeze(1)), dim=1)  # size [B, 2, 512]
-        
-        affordance_prediction = self.logit_scale * torch.einsum('bij,bjk->bik', text_features, point_features) \
-            / (torch.einsum('bij,bjk->bik', torch.norm(text_features, dim=2, keepdim=True), \
-                torch.norm(point_features, dim=1, keepdim=True)))   # size [B, 2, 2048]
-        
-        affordance_prediction = F.log_softmax(affordance_prediction, dim=1)
-        affordance_loss = F.nll_loss(affordance_prediction, affordance_label)
-        
-        _ts = torch.randint(1, self.n_T + 1, (B,)).to(self.device)
-        noise = torch.randn_like(g)  # eps ~ N(0, 1), g size [B, 7]
-        g_t = (
-            self.sqrtab[_ts - 1, None] * g
-            + self.sqrtmab[_ts - 1, None] * noise
-        )  # This is the g_t, which is sqrt(alphabar) g_0 + sqrt(1-alphabar) * eps
+        point_features, c, center = self.encode(xyz, fps_idx)
+        text_features = text_encoder(text)
+        affordance_loss = F.nll_loss(self.affordance_log_prob(point_features[object_index], text_features), affordance_label)
 
-        # dropout context with some probability
-        context_mask = torch.bernoulli(torch.zeros(B, 1) + 1 - self.drop_prob).to(self.device)
-        
-        # Loss for poseing is MSE between added noise, and our predicted noise
-        pose_loss = self.loss_mse(noise, self.posenet(g_t, c, foreground_text_features, context_mask, _ts / self.n_T))
+        translation = (poses[..., :3, 3] - center[object_index][:, None]) / self.translation_scale
+        g = torch.cat((poses[..., :3, 0], poses[..., :3, 1], translation), dim=-1)  # size [P, N, 9]
+        P, N, _ = g.shape
+        g = g.reshape(P * N, -1)
+        c = c[object_index].repeat_interleave(N, dim=0)
+        text_features = text_features.repeat_interleave(N, dim=0)
+
+        _ts = torch.randint(1, self.n_T + 1, (P * N,), device=g.device)
+        noise = torch.randn_like(g)
+        g_t = self.sqrtab[_ts, None] * g + self.sqrtmab[_ts, None] * noise
+        context_mask = (torch.rand(P * N, 1, device=g.device) >= self.drop_prob).float()    # drop the conditions randomly
+        pose_loss = F.mse_loss(self.posenet(g_t, c, text_features, context_mask, _ts / self.n_T), noise)
         return affordance_loss, pose_loss
-    
+
+    @torch.no_grad()
     def detect_and_sample(self, xyz, text, n_sample, guide_w):
-        """_summary_
-        Detect affordance for one point cloud and sample [n_sample] poses that support the 'text' affordance task,
-        following the guidance sampling scheme described in 'Classifier-Free Diffusion Guidance'.
+        """Detect the affordance region and sample poses, as in 'Classifier-Free Diffusion Guidance'.
+
+        Args:
+            xyz: one point cloud, size [1, 2048, 3]
+            text: the affordance
+            n_sample: number of poses
+            guide_w: guidance scale
+
+        Returns:
+            affordance prediction, size [1, 2048]
+            poses as [quaternion, translation], size [n_sample, 7]
         """
-        g_i = torch.randn(n_sample, (7)).to(self.device) # start by sampling from Gaussian noise
-        point_features, c = self.pointnetplusplus(xyz) # point_features size [1, 512, 2048], c size [1, 1024]
-        foreground_text_features = text_encoder(text)   # size [1, 512]
-        background_text_features = text_encoder([self.background_text] * 1)
-        text_features = torch.cat((background_text_features.unsqueeze(1), \
-            foreground_text_features.unsqueeze(1)), dim=1)  # size [B, 2, 512]
-        
-        affordance_prediction = self.logit_scale * torch.einsum('bij,bjk->bik', text_features, point_features) \
-            / (torch.einsum('bij,bjk->bik', torch.norm(text_features, dim=2, keepdim=True), \
-                torch.norm(point_features, dim=1, keepdim=True)))   # size [1, 2, 2048]
-        
-        affordance_prediction = F.log_softmax(affordance_prediction, dim=1) # .cpu().numpy()
-        c_i = c.repeat(n_sample, 1)
-        t_i = foreground_text_features.repeat(n_sample, 1)
-        context_mask = torch.ones((n_sample, 1)).float().to(self.device)
-        
-        # Double the batch
-        c_i = c_i.repeat(2, 1)
-        t_i = t_i.repeat(2, 1)
-        context_mask = context_mask.repeat(2, 1)
-        context_mask[n_sample:] = 0.    # make second half of the back context-free
-        
+        point_features, c, center = self.encode(xyz)
+        text_features = text_encoder(text)
+        affordance_prediction = self.affordance_log_prob(point_features, text_features).argmax(dim=1)
+
+        # First half of the batch is conditioned, second half is context-free
+        c = c.expand(2 * n_sample, -1)
+        text_features = text_features.expand(2 * n_sample, -1)
+        context_mask = torch.ones((2 * n_sample, 1), device=xyz.device)
+        context_mask[n_sample:] = 0.
+
+        g = torch.randn((n_sample, 9), device=xyz.device)
         for i in range(self.n_T, 0, -1):
-            _t_is = torch.tensor([i / self.n_T]).repeat(n_sample).repeat(2).to(self.device)
-            g_i = g_i.repeat(2, 1)
-            
-            z = torch.randn(n_sample, (7)) if i > 1 else torch.zeros((n_sample, 7))
-            z = z.to(self.device)
-            eps = self.posenet(g_i, c_i, t_i, context_mask, _t_is)
-            eps1 = eps[:n_sample]
-            eps2 = eps[n_sample:]
+            _t = torch.full((2 * n_sample,), i / self.n_T, device=xyz.device)
+            eps1, eps2 = self.posenet(g.repeat(2, 1), c, text_features, context_mask, _t).chunk(2)
             eps = (1 + guide_w) * eps1 - guide_w * eps2
-            
-            g_i = g_i[:n_sample]
-            g_i = self.oneover_sqrta[i] * (g_i - eps * self.mab_over_sqrtmab[i]) + self.sqrt_beta_t[i] * z
-        return np.argmax(affordance_prediction.cpu().numpy(), axis=1), g_i.cpu().numpy()
+            z = torch.randn_like(g) if i > 1 else 0.
+            g = self.oneover_sqrta[i] * (g - eps * self.mab_over_sqrtmab[i]) + self.sqrt_beta_t[i] * z
+
+        # Make the two columns orthonormal to get the rotation matrix
+        x = F.normalize(g[:, :3], dim=1)
+        y = F.normalize(g[:, 3:6] - (x * g[:, 3:6]).sum(dim=1, keepdim=True) * x, dim=1)
+        rotation = torch.stack((x, y, torch.linalg.cross(x, y)), dim=2)
+        translation = g[:, 6:] * self.translation_scale + center
+        poses = np.concatenate((R.from_matrix(rotation.cpu().numpy()).as_quat(), translation.cpu().numpy()), axis=1)
+        return affordance_prediction.cpu().numpy(), poses.astype(np.float32)

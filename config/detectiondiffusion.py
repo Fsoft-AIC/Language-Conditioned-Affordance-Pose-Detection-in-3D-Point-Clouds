@@ -1,23 +1,12 @@
 import os
-import torch
 from os.path import join as opj
-from utils import PN2_BNMomentum
 
 exp_name = 'detectiondiffusion'
 seed = 1
 log_dir = opj("./log/", exp_name)
-try:
-    os.makedirs(log_dir)
-except:
-    print('Logging Dir is already existed!')
+os.makedirs(log_dir, exist_ok=True)
 
-# scheduler = dict(
-#     type='lr_lambda',
-#     lr_lambda=PN2_Scheduler(init_lr=0.001, step=20,
-#                             decay_rate=0.5, min_lr=1e-5)
-# )
-
-scheduler = None
+scheduler = None    # learning rate scheduler, e.g. dict(type='step', step_size=300, gamma=0.5)
 
 optimizer = dict(
     type='adam',
@@ -28,26 +17,24 @@ optimizer = dict(
 )
 
 model = dict(
-    type='detectiondiffusion',
-    device=torch.device('cuda'),
     background_text='none',
     betas=[1e-4, 0.02],
     n_T=1000,
     drop_prob=0.1,
-    weights_init='default_init',
+    translation_scale=0.1,  # typical distance (m) of the grippers to the object center
 )
 
 training_cfg = dict(
-    model=model,
-    batch_size=32,
-    epoch=200,
-    gpu='0',
-    workflow=dict(
-        train=1,
-    ),
-    bn_momentum=PN2_BNMomentum(origin_m=0.1, m_decay=0.5, step=20),
+    batch_size=16,      # number of objects, in total over all GPUs
+    drop_last=True,     # skip the last batch of an epoch, which has only 8 of the 120 training objects
+    epoch=900,          # one epoch is 7 steps
+    gpu='0,1',          # e.g. '0' for one GPU, '0,1' for two
+    num_workers=0,      # the data are in memory, and starting workers takes longer than an epoch
+    ema_decay=0.999,    # moving average of the weights, which is saved as the model; None to disable
+    save_interval=100,  # keep a separate checkpoint every 100 epochs
 )
 
 data = dict(
-    data_path="../full_shape_release.pkl",
+    data_path="./data/full_shape_release.pkl",
+    fps_cache=16,       # number of precomputed point samplings per object, 0 to disable
 )

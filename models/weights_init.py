@@ -1,15 +1,8 @@
-import torch
+import torch.nn as nn
+
 
 def weights_init(m):
-    """_summary_
-    Weights initialization
-    """
-    classname = m.__class__.__name__
-    if classname.find('Conv2d') != -1:
-        torch.nn.init.xavier_normal_(m.weight.data)
-        if m.state_dict().get('bias') != None:
-            torch.nn.init.constant_(m.bias.data, 0.0)
-    elif classname.find('Linear') != -1:
-        torch.nn.init.xavier_normal_(m.weight.data)
-        if m.state_dict().get('bias') != None:
-            torch.nn.init.constant_(m.bias.data, 0.0)
+    """Initialize the 2D convolutions of PointNet++."""
+    if isinstance(m, nn.Conv2d):
+        nn.init.xavier_normal_(m.weight)
+        nn.init.zeros_(m.bias)

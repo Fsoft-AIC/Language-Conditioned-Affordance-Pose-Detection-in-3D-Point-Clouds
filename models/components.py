@@ -1,82 +1,59 @@
+import math
+
+import open_clip
 import torch
 import torch.nn as nn
-import open_clip
-import math
 import torch.nn.functional as F
-from .pointnet_util import PointNetSetAbstractionMsg, PointNetSetAbstraction, PointNetFeaturePropagation
+
+from .pointnet_util import (
+    PointNetFeaturePropagation,
+    PointNetSetAbstractionAll,
+    PointNetSetAbstractionMsg,
+    farthest_point_sample,
+    index_points,
+)
 
 
-class SinusoidalPositionEmbeddings(nn.Module):
-    """
-    Sinusoidal embedding for time step.
-    """
-    def __init__(self, dim, scale=1.0):
-        super().__init__()
-        self.dim = dim
-        self.scale = scale
-
-    def forward(self, time):
-        time = time * self.scale
-        device = time.device
-        half_dim = self.dim // 2
-        embeddings = math.log(10000) / (half_dim - 1 + 1e-5)
-        embeddings = torch.exp(torch.arange(half_dim, device=device) * -embeddings)
-        embeddings = time.unsqueeze(-1) * embeddings.unsqueeze(0)
-        embeddings = torch.cat((embeddings.sin(), embeddings.cos()), dim=-1)
-        return embeddings
-
-    def __len__(self):
-        return self.dim
-    
-
-class TimeNet(nn.Module):
-    """
-    Time Embeddings
-    """
-    def __init__(self, dim):
-        super().__init__()
-        self.net = nn.Sequential(
-            nn.Linear(1, dim),
-            nn.GELU(),
-            nn.Linear(dim, dim)
-        )
-    def forward(self, t):
-        return self.net(t)
-   
- 
 class TextEncoder(nn.Module):
-    """
-    Text Encoder to encode the text prompt.
+    """Encode texts with CLIP.
+
+    The CLIP model is frozen, so the features of each text are computed only once.
+    The model is loaded at the first use, after the GPU has been selected.
     """
     def __init__(self, device):
-        super(TextEncoder, self).__init__()
+        super().__init__()
         self.device = device
-        self.clip_model, _, _ = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k",
-                                                                      device=self.device)
-    
+        self.clip_model = None
+        self.cache = {}
+
+    def load(self):
+        with torch.random.fork_rng(devices=[torch.cuda.current_device()]):  # keep the random state of the training
+            self.clip_model, _, _ = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k",
+                                                                          device=self.device)
+        self.tokenizer = open_clip.get_tokenizer("ViT-B-32")
+
+    @torch.no_grad()
     def forward(self, texts):
-        """
-        texts can be a single string or a list of strings.
-        """
-        tokenizer = open_clip.get_tokenizer("ViT-B-32")
-        tokens = tokenizer(texts).to(self.device)
-        text_features = self.clip_model.encode_text(tokens).to(self.device)
-        return text_features
+        """Return the features of a string or a list of strings, size [number of texts, 512]."""
+        texts = [texts] if isinstance(texts, str) else texts
+        new_texts = sorted(set(texts) - set(self.cache))
+        if new_texts:
+            if self.clip_model is None:
+                self.load()
+            self.cache.update(zip(new_texts, self.clip_model.encode_text(self.tokenizer(new_texts).to(self.device))))
+        return torch.stack([self.cache[text] for text in texts])
 
 
 class PointNetPlusPlus(nn.Module):
-    """_summary_
-    PointNet++ class.
-    """
+    """PointNet++ backbone. The radii (in meters) are chosen for objects of 10-50 cm."""
     def __init__(self):
-        super(PointNetPlusPlus, self).__init__()
-        self.sa1 = PointNetSetAbstractionMsg(512, [0.1, 0.2, 0.4], [
-                                             32, 64, 128], 3, [[32, 32, 64], [64, 64, 128], [64, 96, 128]])
-        self.sa2 = PointNetSetAbstractionMsg(
-            128, [0.4, 0.8], [64, 128], 128+128+64, [[128, 128, 256], [128, 196, 256]])
-        self.sa3 = PointNetSetAbstraction(
-            npoint=None, radius=None, nsample=None, in_channel=512 + 3, mlp=[256, 512, 1024], group_all=True)
-        
+        super().__init__()
+        self.sa1 = PointNetSetAbstractionMsg(npoint=512, radius_list=[0.0125, 0.025, 0.05], nsample_list=[32, 64, 128],
+                                             in_channel=3, mlp_list=[[32, 32, 64], [64, 64, 128], [64, 96, 128]])
+        self.sa2 = PointNetSetAbstractionMsg(npoint=128, radius_list=[0.05, 0.1], nsample_list=[64, 128],
+                                             in_channel=320, mlp_list=[[128, 128, 256], [128, 196, 256]])
+        self.sa3 = PointNetSetAbstractionAll(in_channel=512 + 3, mlp=[256, 512, 1024])
+
         self.fp3 = PointNetFeaturePropagation(in_channel=1536, mlp=[256, 256])
         self.fp2 = PointNetFeaturePropagation(in_channel=576, mlp=[256, 128])
         self.fp1 = PointNetFeaturePropagation(in_channel=134, mlp=[128, 128])
@@ -84,204 +61,75 @@ class PointNetPlusPlus(nn.Module):
         self.conv1 = nn.Conv1d(128, 512, 1)
         self.bn1 = nn.BatchNorm1d(512)
 
-    def forward(self, xyz):
-        """_summary_
-        Return point-wise features and point cloud representation.
+    def forward(self, xyz, fps_idx=None):
         """
-        # Set Abstraction layers
-        xyz = xyz.contiguous().transpose(1, 2)
-        l0_xyz = xyz
-        l0_points = xyz
-        l1_xyz, l1_points = self.sa1(l0_xyz, l0_points)
-        l2_xyz, l2_points = self.sa2(l1_xyz, l1_points)
-        l3_xyz, l3_points = self.sa3(l2_xyz, l2_points)
-        c = l3_points.squeeze()
+        Args:
+            xyz: point clouds, size [B, N, 3]
+            fps_idx: indices of the farthest point sampling in sa1 and sa2, computed here if not given
 
-        # Feature Propagation layers
-        l2_points = self.fp3(l2_xyz, l3_xyz, l2_points, l3_points)
+        Returns:
+            point-wise features, size [B, 512, N]
+            point cloud representations, size [B, 1024]
+        """
+        fps_idx1, fps_idx2 = (None, None) if fps_idx is None else fps_idx
+        # Set abstraction layers. The positions are also the input features.
+        xyz = xyz.transpose(1, 2)
+        l1_xyz, l1_points = self.sa1(xyz, xyz, fps_idx1)
+        l2_xyz, l2_points = self.sa2(l1_xyz, l1_points, fps_idx2)
+        l3_points = self.sa3(l2_xyz, l2_points)
+
+        # Feature propagation layers
+        l2_points = self.fp3(l2_xyz, None, l2_points, l3_points)
         l1_points = self.fp2(l1_xyz, l2_xyz, l1_points, l2_points)
-        l0_points = self.fp1(l0_xyz, l1_xyz, torch.cat(
-            [l0_xyz, l0_points], 1), l1_points)
-        l0_points = self.bn1(self.conv1(l0_points))
-        return l0_points, c
+        l0_points = self.fp1(xyz, l1_xyz, torch.cat([xyz, xyz], dim=1), l1_points)
+        return self.bn1(self.conv1(l0_points)), l3_points.squeeze(-1)
+
+
+@torch.no_grad()
+def precompute_fps(xyz, num_variants, npoints=(512, 128)):
+    """Precompute the farthest point sampling of PointNetPlusPlus for several random starting points.
+
+    Args:
+        xyz: point clouds, size [S, N, 3]
+        num_variants: number of samplings per point cloud
+        npoints: number of points sampled in sa1 and sa2
+
+    Returns:
+        indices for sa1 and sa2, sizes [S, num_variants, 512] and [S, num_variants, 128]
+    """
+    idx1 = [farthest_point_sample(xyz, npoints[0]) for _ in range(num_variants)]
+    idx2 = [farthest_point_sample(index_points(xyz, idx), npoints[1]) for idx in idx1]
+    return torch.stack(idx1, dim=1).cpu(), torch.stack(idx2, dim=1).cpu()
 
 
 class PoseNet(nn.Module):
-    """_summary_
-    ContextPoseNet class. This class is for a denoising step in the diffusion.
-    """
-    def __init__(self):
-        super(PoseNet, self).__init__()
-        self.cloud_net0 = nn.Sequential(
-            nn.Linear(1024, 512),
-            nn.GroupNorm(8, 512),
-            nn.GELU(),
-            nn.Linear(512, 128),
-            nn.GELU(),
-            nn.Linear(128, 32)
-        )
-        self.cloud_net3 = nn.Sequential(
-            nn.Linear(32, 16),
-            nn.GroupNorm(4, 16),
-            nn.GELU(),
-            nn.Linear(16, 6)
-        )
-        self.cloud_net2 = nn.Sequential(
-            nn.Linear(32, 16),
-            nn.GroupNorm(4, 16),
-            nn.GELU(),
-            nn.Linear(16, 4)
-        )
-        self.cloud_net1 = nn.Sequential(
-            nn.Linear(32, 16),
-            nn.GroupNorm(4, 16),
-            nn.GELU(),
-            nn.Linear(16, 2)
-        )
-        self.cloud_influence_net3 = nn.Sequential(
-            nn.Linear(6 + 6 + 7, 6),
-            nn.GELU(),
-            nn.Linear(6, 6)
-        )
-        self.cloud_influence_net2 = nn.Sequential(
-            nn.Linear(4 + 4 + 7, 4),
-            nn.GELU(),
-            nn.Linear(4, 4)
-        )
-        self.cloud_influence_net1 = nn.Sequential(
-            nn.Linear(2 + 2 + 7, 2),
-            nn.GELU(),
-            nn.Linear(2, 2)
-        )
-
-        self.text_net0 = nn.Sequential(
-            nn.Linear(512, 256),
-            nn.GroupNorm(8, 256),
-            nn.GELU(),
-            nn.Linear(256, 128),
-            nn.GELU(),
-            nn.Linear(128, 32)
-        )
-        self.text_net3 = nn.Sequential(
-            nn.Linear(32, 16),
-            nn.GroupNorm(4, 16),
-            nn.GELU(),
-            nn.Linear(16, 6)
-        )
-        self.text_net2 = nn.Sequential(
-            nn.Linear(32, 16),
-            nn.GroupNorm(4, 16),
-            nn.GELU(),
-            nn.Linear(16, 4)
-        )
-        self.text_net1 = nn.Sequential(
-            nn.Linear(32, 16),
-            nn.GroupNorm(4, 16),
-            nn.GELU(),
-            nn.Linear(16, 2)
-        )
-        self.text_influence_net3 = nn.Sequential(
-            nn.Linear(6 + 6 + 7, 6),
-            nn.GELU(),
-            nn.Linear(6, 6)
-        )
-        self.text_influence_net2 = nn.Sequential(
-            nn.Linear(4 + 4 + 7, 4),
-            nn.GELU(),
-            nn.Linear(4, 4)
-        )
-        self.text_influence_net1 = nn.Sequential(
-            nn.Linear(2 + 2 + 7, 2),
-            nn.GELU(),
-            nn.Linear(2, 2)
-        )
-        
-        # self.time_net3 = SinusoidalPositionEmbeddings(dim=6)
-        # self.time_net2 = SinusoidalPositionEmbeddings(dim=4)
-        # self.time_net1 = SinusoidalPositionEmbeddings(dim=2)
-        self.time_net3 = TimeNet(dim=6)
-        self.time_net2 = TimeNet(dim=4)
-        self.time_net1 = TimeNet(dim=2)
-
-        self.down1 = nn.Sequential(
-            nn.Linear(7, 6),
-            nn.GELU(),
-            nn.Linear(6, 6)
-        )
-        self.down2 = nn.Sequential(
-            nn.Linear(6, 4),
-            nn.GELU(),
-            nn.Linear(4, 4)
-        )
-        self.down3 = nn.Sequential(
-            nn.Linear(4, 2),
-            nn.GELU(),
-            nn.Linear(2, 2)
-        )
-
-        self.up1 = nn.Sequential(
-            nn.Linear(2 + 4, 4),
-            nn.GELU(),
-            nn.Linear(4, 4)
-        )
-        self.up2 = nn.Sequential(
-            nn.Linear(4 + 6, 6),
-            nn.GELU(),
-            nn.Linear(6, 6)
-        )
-        self.up3 = nn.Sequential(
-            nn.Linear(6 + 7, 7),
-            nn.GELU(),
-            nn.Linear(7, 7)
-        )
+    """Residual MLP that predicts the noise in a denoising step of the diffusion."""
+    def __init__(self, pose_dim=9, width=512, num_blocks=4, time_dim=128):
+        super().__init__()
+        self.cloud_net = nn.Sequential(nn.Linear(1024, 256), nn.GELU())
+        self.text_net = nn.Sequential(nn.Linear(512, 256), nn.GELU())
+        self.input_layer = nn.Linear(pose_dim + time_dim + 512, width)
+        self.blocks = nn.ModuleList([
+            nn.Sequential(nn.LayerNorm(width), nn.Linear(width, width), nn.GELU(), nn.Linear(width, width))
+            for _ in range(num_blocks)
+        ])
+        self.output_layer = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, pose_dim))
+        self.register_buffer('frequencies', torch.exp(-math.log(10000) * torch.arange(time_dim // 2) / (time_dim // 2 - 1)),
+                             persistent=False)
 
     def forward(self, g, c, t, context_mask, _t):
-        """_summary_
+        """
         Args:
-            g: pose representations, size [B, 7]
+            g: noisy pose vectors, size [B, 9]
             c: point cloud representations, size [B, 1024]
             t: affordance texts, size [B, 512]
             context_mask: masks {0, 1} for the contexts, size [B, 1]
-            _t is for the timesteps, size [B,]
+            _t: timesteps in (0, 1], size [B]
         """
-        c = c * context_mask
-        c0 = self.cloud_net0(c)
-        c1 = self.cloud_net1(c0)
-        c2 = self.cloud_net2(c0)
-        c3 = self.cloud_net3(c0)
-       
-        t = t * context_mask
-        t0 = self.text_net0(t)
-        t1 = self.text_net1(t0)
-        t2 = self.text_net2(t0)
-        t3 = self.text_net3(t0)
-       
-        _t0 = _t.unsqueeze(1)
-        _t1 = self.time_net1(_t0)
-        _t2 = self.time_net2(_t0)
-        _t3 = self.time_net3(_t0)
-
-        g = g.float()
-        g_down1 = self.down1(g) # 6
-        g_down2 = self.down2(g_down1) # 4
-        g_down3 = self.down3(g_down2) # 2
-
-        c1_influence = self.cloud_influence_net1(torch.cat((c1, g, _t1), dim=1))
-        t1_influence = self.text_influence_net1(torch.cat((t1, g, _t1), dim=1))
-        influences1 = F.softmax(torch.cat((c1_influence.unsqueeze(1), t1_influence.unsqueeze(1)), dim=1), dim=1)
-        ct1 = (c1 * influences1[:, 0, :] + t1 * influences1[:, 1, :])
-        up1 = self.up1(torch.cat((g_down3 * ct1 + _t1, g_down2), dim=1))
-
-        c2_influence = self.cloud_influence_net2(torch.cat((c2, g, _t2), dim=1))
-        t2_influence = self.text_influence_net2(torch.cat((t2, g, _t2), dim=1))
-        influences2 = F.softmax(torch.cat((c2_influence.unsqueeze(1), t2_influence.unsqueeze(1)), dim=1), dim=1)
-        ct2 = (c2 * influences2[:, 0, :] + t2 * influences2[:, 1, :])
-        up2 = self.up2(torch.cat((up1 * ct2 + _t2, g_down1), dim=1))
-
-        c3_influence = self.cloud_influence_net3(torch.cat((c3, g, _t3), dim=1))
-        t3_influence = self.text_influence_net3(torch.cat((t3, g, _t3), dim=1))
-        influences3 = F.softmax(torch.cat((c3_influence.unsqueeze(1), t3_influence.unsqueeze(1)), dim=1), dim=1)
-        ct3 = (c3 * influences3[:, 0, :] + t3 * influences3[:, 1, :])
-        up3 = self.up3(torch.cat((up2 * ct3 + _t3, g), dim=1))  # size [B, 7]
-
-        return up3
+        angles = 1000 * _t[:, None] * self.frequencies
+        c = self.cloud_net(c * context_mask)
+        t = self.text_net(F.normalize(t, dim=1) * context_mask)
+        h = self.input_layer(torch.cat((g, angles.sin(), angles.cos(), c, t), dim=1))
+        for block in self.blocks:
+            h = h + block(h)
+        return self.output_layer(h)

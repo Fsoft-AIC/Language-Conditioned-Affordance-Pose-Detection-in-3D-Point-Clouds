@@ -1,46 +1,56 @@
-import os
-from os.path import join as opj
-from gorilla.config import Config
-from utils import *
 import argparse
+import os
+import socket
+from os.path import join as opj
+
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
+from gorilla.config import Config
+from torch.nn.parallel import DistributedDataParallel
+
+from utils import IOStream, Trainer, build_dataset, build_loader, build_model, build_optimizer, set_random_seed
 
 
-# Argument Parser
 def parse_args():
     parser = argparse.ArgumentParser(description="Train a model")
-    parser.add_argument("--config", help="train config file path")
-    args = parser.parse_args()
-    return args
+    parser.add_argument("--config", required=True, help="train config file path")
+    return parser.parse_args()
+
+
+def main(rank, num_gpu, port, args):
+    """Training process of one GPU."""
+    cfg = Config.fromfile(args.config)
+    torch.cuda.set_device(rank)
+    if num_gpu > 1:
+        dist.init_process_group('nccl', init_method=f'tcp://127.0.0.1:{port}', rank=rank, world_size=num_gpu)
+
+    logger = IOStream(opj(cfg.log_dir, 'run.log') if rank == 0 else None)
+    logger.cprint(f'Use {num_gpu} GPUs: {os.environ["CUDA_VISIBLE_DEVICES"]}')
+    logger.cprint(f'Set seed to {cfg.seed}')
+    set_random_seed(cfg.seed)
+    model = build_model(cfg).cuda()
+    if num_gpu > 1:
+        model = torch.nn.SyncBatchNorm.convert_sync_batchnorm(model)
+        model = DistributedDataParallel(model, device_ids=[rank])
+        set_random_seed(cfg.seed + rank)    # different noise on each GPU
+
+    train_loader = build_loader(cfg, build_dataset(cfg), num_gpu)
+    optimizer, scheduler = build_optimizer(cfg, model)
+    Trainer(cfg, model, train_loader, optimizer, scheduler, logger, rank).run()
+    if num_gpu > 1:
+        dist.destroy_process_group()
 
 
 if __name__ == "__main__":
     args = parse_args()
-    cfg = Config.fromfile(args.config)
-        
-    logger = IOStream(opj(cfg.log_dir, 'run.log'))
-    os.environ["CUDA_VISIBLE_DEVICES"] = cfg.training_cfg.gpu
-    num_gpu = len(cfg.training_cfg.gpu.split(','))      # number of GPUs to use
-    logger.cprint('Use %d GPUs: %s' % (num_gpu, cfg.training_cfg.gpu))
-    if cfg.get('seed') != None:     # set random seed
-        set_random_seed(cfg.seed)
-        logger.cprint('Set seed to %d' % cfg.seed)
-    model = build_model(cfg).cuda()     # build the model from configuration
-
-    print("Training from scratch!")
-
-    dataset_dict = build_dataset(cfg)       # build the dataset
-    loader_dict = build_loader(cfg, dataset_dict)       # build the loader
-    optim_dict = build_optimizer(cfg, model)        # build the optimizer
-    
-    # construct the training process
-    training = dict(
-        model=model,
-        dataset_dict=dataset_dict,
-        loader_dict=loader_dict,
-        optim_dict=optim_dict,
-        logger=logger
-    )
-
-    task_trainer = Trainer(cfg, training)
-    task_trainer.run()
+    # CUDA_VISIBLE_DEVICES has priority over the configuration if it is set
+    gpus = os.environ.setdefault("CUDA_VISIBLE_DEVICES", Config.fromfile(args.config).training_cfg.gpu)
+    num_gpu = len(gpus.split(','))
+    if num_gpu > 1:
+        with socket.socket() as s:      # find a free port for the communication between the processes
+            s.bind(('127.0.0.1', 0))
+            port = s.getsockname()[1]
+        mp.spawn(main, args=(num_gpu, port, args), nprocs=num_gpu)
+    else:
+        main(0, 1, None, args)

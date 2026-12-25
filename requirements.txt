@@ -1,9 +1,16 @@
-numpy
-tqdm
-h5py
-scikit_learn==1.3.0
+# Tested with Python 3.12 and an NVIDIA driver supporting CUDA 12.8.
+# For another CUDA version, change "cu128" in the three places below.
+--extra-index-url https://download.pytorch.org/whl/cu128
+torch==2.11.0+cu128
+torchvision==0.26.0+cu128
+numpy==2.5.5
+tqdm==4.70.2
+scipy==1.18.1
+trimesh==5.2.6
+open_clip_torch==4.3.0
 gorilla-core==0.2.7.8
-torch==2.0.1
-scipy==1.11.1
-trimesh==4.0.7
-open_clip_torch
+# imported by gorilla-core but missing from its declared dependencies
+six==1.17.0
+opencv-python-headless==5.1.0.95
+# needed by trimesh's viewer (visualize.py); trimesh does not support pyglet 2
+pyglet<2

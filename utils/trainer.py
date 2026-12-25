@@ -1,75 +1,80 @@
+import copy
+from os.path import join as opj
+
 import torch
 from tqdm import tqdm
-from os.path import join as opj
-from utils import *
 
 
-DEVICE = torch.device('cuda')
+def to_cuda(value):
+    if isinstance(value, torch.Tensor):
+        return value.cuda()
+    if isinstance(value, (list, tuple)):
+        return [to_cuda(v) for v in value]
+    return value    # strings
 
 
-class Trainer(object):
-    def __init__(self, cfg, running):
-        super().__init__()
+class Trainer:
+    """Training loop.
+
+    With several GPUs, each of them runs one Trainer on its part of every batch.
+    Only the one with rank 0 prints and saves checkpoints.
+    """
+    def __init__(self, cfg, model, train_loader, optimizer, scheduler, logger, rank=0):
         self.cfg = cfg
-        self.logger = running['logger']
-        self.model = running["model"]
-        self.dataset_dict = running["dataset_dict"]
-        self.loader_dict = running["loader_dict"]
-        self.train_loader = self.loader_dict.get("train_loader", None)
-        self.optimizer_dict = running["optim_dict"]
-        self.optimizer = self.optimizer_dict.get("optimizer", None)
-        self.scheduler = self.optimizer_dict.get("scheduler", None)
+        self.model = model
+        self.train_loader = train_loader
+        self.optimizer = optimizer
+        self.scheduler = scheduler
+        self.logger = logger
+        self.rank = rank
         self.epoch = 0
-        self.bn_momentum = self.cfg.training_cfg.get('bn_momentum', None)
-              
-    def train(self):
+        self.num_updates = 0
+        self.ema_decay = cfg.training_cfg.ema_decay
+        self.raw_model = getattr(model, 'module', model)    # without the multi-GPU wrapper
+        self.saved_model = copy.deepcopy(self.raw_model) if self.ema_decay else self.raw_model
+
+    @torch.no_grad()
+    def update_ema(self):
+        """Update the exponential moving average of the weights, which is the model that is saved."""
+        self.num_updates += 1
+        decay = min(self.ema_decay, self.num_updates / (self.num_updates + 9))    # shorter average at the beginning
+        weights = self.raw_model.state_dict()
+        for name, average in self.saved_model.state_dict().items():
+            if average.is_floating_point():
+                average.lerp_(weights[name], 1 - decay)
+            else:
+                average.copy_(weights[name])
+
+    def train_epoch(self):
         self.model.train()
-        self.logger.cprint("Epoch(%d) begin training........" % self.epoch)
-        pbar = tqdm(self.train_loader)
-        for _, _, xyz, text, affordance_label, rotation, translation in pbar:
+        self.logger.cprint(f"Epoch({self.epoch}) begin training........")
+        if hasattr(self.train_loader.sampler, 'set_epoch'):     # new shuffle of the data over the GPUs
+            self.train_loader.sampler.set_epoch(self.epoch)
+        pbar = tqdm(self.train_loader, disable=self.rank != 0)
+        for batch in pbar:
             self.optimizer.zero_grad()
-            xyz = xyz.float()
-            rotation = rotation.float()
-            translation = translation.float()
-            affordance_label = affordance_label.squeeze().long()
-
-            g = torch.cat((rotation, translation), dim=1)
-            xyz = xyz.to(DEVICE)
-            affordance_label = affordance_label.to(DEVICE)
-            g = g.to(DEVICE)
-            
-            affordance_loss, pose_loss = self.model(xyz, text, affordance_label, g)
-            loss = affordance_loss + pose_loss
-            loss.backward()
-            
-            affordance_l = affordance_loss.item()
-            pose_l = pose_loss.item()
-            pbar.set_description(f'Affordance loss: {affordance_l:.5f}, Pose loss: {pose_l:.5f}')
+            affordance_loss, pose_loss = self.model(**{k: to_cuda(v) for k, v in batch.items()})
+            (affordance_loss + pose_loss).backward()
             self.optimizer.step()
-            
-        if self.scheduler != None:
-            self.scheduler.step()   
-        if self.bn_momentum != None:
-            self.model.apply(lambda x: self.bn_momentum(x, self.epoch))
-        
-        outstr = f"\nEpoch {self.epoch}, Last Affordance loss: {affordance_l:.5f}, Last Pose loss: {pose_l:.5f}"
-        self.logger.cprint(outstr)
-        print('Saving checkpoint')
-        torch.save(self.model.state_dict(), opj(self.cfg.log_dir, 'current_model.t7'))
-        self.epoch += 1
+            if self.ema_decay and self.rank == 0:
+                self.update_ema()
+            pbar.set_description(f'Affordance loss: {affordance_loss.item():.5f}, Pose loss: {pose_loss.item():.5f}')
 
-    def val(self):
-       raise NotImplementedError
-       
-    def test(self):
-        raise NotImplementedError
+        if self.scheduler is not None:
+            self.scheduler.step()
+
+        self.logger.cprint(f"\nEpoch {self.epoch}, Last Affordance loss: {affordance_loss.item():.5f}, "
+                           f"Last Pose loss: {pose_loss.item():.5f}")
+        self.epoch += 1
+        self.save('current_model.t7')
+        save_interval = self.cfg.training_cfg.save_interval
+        if save_interval and self.epoch % save_interval == 0:
+            self.save(f'epoch_{self.epoch:03d}.t7')
+
+    def save(self, name):
+        if self.rank == 0:
+            torch.save(self.saved_model.state_dict(), opj(self.cfg.log_dir, name))
 
     def run(self):
-        EPOCH = self.cfg.training_cfg.epoch
-        workflow = self.cfg.training_cfg.workflow
-        
-        while self.epoch < EPOCH:
-            for key, running_epoch in workflow.items():
-                epoch_runner = getattr(self, key)
-                for _ in range(running_epoch):
-                    epoch_runner()
+        while self.epoch < self.cfg.training_cfg.epoch:
+            self.train_epoch()

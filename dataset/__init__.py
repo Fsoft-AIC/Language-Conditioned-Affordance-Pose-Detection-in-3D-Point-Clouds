@@ -1,4 +1,3 @@
-from .ThreeDAPDataset import ThreeDAPDataset
+from .ThreeDAPDataset import ThreeDAPDataset, split_data
 
-
-__all__ = ['ThreeDAPDataset']
+__all__ = ['ThreeDAPDataset', 'split_data']
