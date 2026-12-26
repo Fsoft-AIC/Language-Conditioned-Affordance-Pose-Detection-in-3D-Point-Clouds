@@ -7,8 +7,6 @@ from scipy.spatial.transform import Rotation as R
 from .components import PointNetPlusPlus, PoseNet, TextEncoder
 from .weights_init import weights_init
 
-text_encoder = TextEncoder(device=torch.device('cuda'))
-
 
 def linear_diffusion_schedule(betas, T):
     """Coefficients of the diffusion with a linear noise schedule."""
@@ -44,9 +42,11 @@ class DetectionDiffusion(nn.Module):
 
     Inputs and outputs are in the original coordinate frame of the object.
     """
-    def __init__(self, betas=(1e-4, 0.02), n_T=1000, background_text='none', drop_prob=0.1, translation_scale=0.1):
+    def __init__(self, text_encoder='clip', betas=(1e-4, 0.02), n_T=1000, background_text='none', drop_prob=0.1,
+                 translation_scale=0.1):
         """
         Args:
+            text_encoder: 'clip' or 'mpnet'
             betas: first and last noise level of the diffusion
             n_T: number of diffusion steps
             background_text: text for the points outside of the affordance region
@@ -54,9 +54,10 @@ class DetectionDiffusion(nn.Module):
             translation_scale: typical distance (m) of the grippers to the object center, which is mapped to 1
         """
         super().__init__()
-        self.pointnetplusplus = PointNetPlusPlus()
+        self.text_encoder = TextEncoder(text_encoder)
+        self.pointnetplusplus = PointNetPlusPlus(self.text_encoder.dim)     # point and text features have the same size
         self.pointnetplusplus.apply(weights_init)
-        self.posenet = PoseNet()
+        self.posenet = PoseNet(self.text_encoder.dim)
         self.logit_scale = nn.Parameter(torch.ones([]) * np.log(1 / 0.07))
 
         # Available as attributes, e.g. self.sqrtab
@@ -76,8 +77,8 @@ class DetectionDiffusion(nn.Module):
 
     def affordance_log_prob(self, point_features, foreground_text_features):
         """Return the log-probabilities of [background, affordance] for each point, size [P, 2, 2048]."""
-        background_text_features = text_encoder([self.background_text]).expand_as(foreground_text_features)
-        text_features = torch.stack((background_text_features, foreground_text_features), dim=1)    # size [P, 2, 512]
+        background_text_features = self.text_encoder([self.background_text]).expand_as(foreground_text_features)
+        text_features = torch.stack((background_text_features, foreground_text_features), dim=1)    # size [P, 2, D]
         logits = self.logit_scale * F.normalize(text_features, dim=2) @ F.normalize(point_features, dim=1)
         return F.log_softmax(logits, dim=1)
 
@@ -92,7 +93,7 @@ class DetectionDiffusion(nn.Module):
             poses: homogeneous transformations, size [P, N, 4, 4]
         """
         point_features, c, center = self.encode(xyz, fps_idx)
-        text_features = text_encoder(text)
+        text_features = self.text_encoder(text)
         affordance_loss = F.nll_loss(self.affordance_log_prob(point_features[object_index], text_features), affordance_label)
 
         translation = (poses[..., :3, 3] - center[object_index][:, None]) / self.translation_scale
@@ -124,7 +125,7 @@ class DetectionDiffusion(nn.Module):
             poses as [quaternion, translation], size [n_sample, 7]
         """
         point_features, c, center = self.encode(xyz)
-        text_features = text_encoder(text)
+        text_features = self.text_encoder(text)
         affordance_prediction = self.affordance_log_prob(point_features, text_features).argmax(dim=1)
 
         # First half of the batch is conditioned, second half is context-free

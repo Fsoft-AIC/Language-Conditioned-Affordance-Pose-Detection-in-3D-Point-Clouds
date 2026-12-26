@@ -17,6 +17,7 @@ optimizer = dict(
 )
 
 model = dict(
+    text_encoder='clip',    # 'clip' or 'mpnet'
     background_text='none',
     betas=[1e-4, 0.02],
     n_T=1000,

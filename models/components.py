@@ -1,6 +1,5 @@
 import math
 
-import open_clip
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -14,39 +13,49 @@ from .pointnet_util import (
 )
 
 
-class TextEncoder(nn.Module):
-    """Encode texts with CLIP.
+class TextEncoder:
+    """Encode texts with a frozen text encoder: 'clip' (CLIP ViT-B/32) or 'mpnet' (the sentence encoder all-mpnet-base-v2).
 
-    The CLIP model is frozen, so the features of each text are computed only once.
-    The model is loaded at the first use, after the GPU has been selected.
+    The features of each text are computed only once. The encoder is loaded at the first use, after the GPU
+    has been selected, and it is not part of the checkpoints.
     """
-    def __init__(self, device):
-        super().__init__()
-        self.device = device
-        self.clip_model = None
+    DIMS = {'clip': 512, 'mpnet': 768}
+
+    def __init__(self, name='clip'):
+        if name not in self.DIMS:
+            raise ValueError(f"Unknown text encoder {name}, choose one of {list(self.DIMS)}!")
+        self.name = name
+        self.dim = self.DIMS[name]
+        self.encode = None
         self.cache = {}
 
     def load(self):
         with torch.random.fork_rng(devices=[torch.cuda.current_device()]):  # keep the random state of the training
-            self.clip_model, _, _ = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k",
-                                                                          device=self.device)
-        self.tokenizer = open_clip.get_tokenizer("ViT-B-32")
+            if self.name == 'clip':
+                import open_clip
+                model, _, _ = open_clip.create_model_and_transforms("ViT-B-32", pretrained="laion2b_s34b_b79k", device='cuda')
+                tokenizer = open_clip.get_tokenizer("ViT-B-32")
+                self.encode = lambda texts: model.encode_text(tokenizer(texts).cuda())
+            else:
+                from sentence_transformers import SentenceTransformer
+                model = SentenceTransformer("sentence-transformers/all-mpnet-base-v2", device='cuda')
+                self.encode = lambda texts: model.encode(texts, convert_to_tensor=True, show_progress_bar=False)
 
     @torch.no_grad()
-    def forward(self, texts):
-        """Return the features of a string or a list of strings, size [number of texts, 512]."""
+    def __call__(self, texts):
+        """Return the features of a string or a list of strings, size [number of texts, dim]."""
         texts = [texts] if isinstance(texts, str) else texts
         new_texts = sorted(set(texts) - set(self.cache))
         if new_texts:
-            if self.clip_model is None:
+            if self.encode is None:
                 self.load()
-            self.cache.update(zip(new_texts, self.clip_model.encode_text(self.tokenizer(new_texts).to(self.device))))
+            self.cache.update(zip(new_texts, self.encode(new_texts).clone()))
         return torch.stack([self.cache[text] for text in texts])
 
 
 class PointNetPlusPlus(nn.Module):
     """PointNet++ backbone. The radii (in meters) are chosen for objects of 10-50 cm."""
-    def __init__(self):
+    def __init__(self, out_dim):
         super().__init__()
         self.sa1 = PointNetSetAbstractionMsg(npoint=512, radius_list=[0.0125, 0.025, 0.05], nsample_list=[32, 64, 128],
                                              in_channel=3, mlp_list=[[32, 32, 64], [64, 64, 128], [64, 96, 128]])
@@ -58,8 +67,8 @@ class PointNetPlusPlus(nn.Module):
         self.fp2 = PointNetFeaturePropagation(in_channel=576, mlp=[256, 128])
         self.fp1 = PointNetFeaturePropagation(in_channel=134, mlp=[128, 128])
 
-        self.conv1 = nn.Conv1d(128, 512, 1)
-        self.bn1 = nn.BatchNorm1d(512)
+        self.conv1 = nn.Conv1d(128, out_dim, 1)
+        self.bn1 = nn.BatchNorm1d(out_dim)
 
     def forward(self, xyz, fps_idx=None):
         """
@@ -68,7 +77,7 @@ class PointNetPlusPlus(nn.Module):
             fps_idx: indices of the farthest point sampling in sa1 and sa2, computed here if not given
 
         Returns:
-            point-wise features, size [B, 512, N]
+            point-wise features, size [B, out_dim, N]
             point cloud representations, size [B, 1024]
         """
         fps_idx1, fps_idx2 = (None, None) if fps_idx is None else fps_idx
@@ -102,18 +111,45 @@ def precompute_fps(xyz, num_variants, npoints=(512, 128)):
     return torch.stack(idx1, dim=1).cpu(), torch.stack(idx2, dim=1).cpu()
 
 
-class PoseNet(nn.Module):
-    """Residual MLP that predicts the noise in a denoising step of the diffusion."""
-    def __init__(self, pose_dim=9, width=512, num_blocks=4, time_dim=128):
+def mlp(in_dim, hidden_dim, out_dim, norm=False):
+    layers = [nn.Linear(in_dim, hidden_dim), nn.GELU(), nn.Linear(hidden_dim, out_dim)]
+    return nn.Sequential(nn.LayerNorm(in_dim), *layers) if norm else nn.Sequential(*layers)
+
+
+class ContextNet(nn.Module):
+    """Combine the point cloud and the text into a unified context, weighted by their influence masks."""
+    def __init__(self, dim, pose_dim, feature_dim):
         super().__init__()
-        self.cloud_net = nn.Sequential(nn.Linear(1024, 256), nn.GELU())
-        self.text_net = nn.Sequential(nn.Linear(512, 256), nn.GELU())
-        self.input_layer = nn.Linear(pose_dim + time_dim + 512, width)
-        self.blocks = nn.ModuleList([
-            nn.Sequential(nn.LayerNorm(width), nn.Linear(width, width), nn.GELU(), nn.Linear(width, width))
-            for _ in range(num_blocks)
+        self.cloud_layer = nn.Linear(feature_dim, dim)
+        self.text_layer = nn.Linear(feature_dim, dim)
+        self.cloud_influence_net = mlp(2 * dim + pose_dim, dim, dim)
+        self.text_influence_net = mlp(2 * dim + pose_dim, dim, dim)
+
+    def forward(self, g, c, t, time):
+        c, t = self.cloud_layer(c), self.text_layer(t)
+        influences = torch.stack((self.cloud_influence_net(torch.cat((c, g, time), dim=1)),
+                                  self.text_influence_net(torch.cat((t, g, time), dim=1)))).softmax(dim=0)
+        return c * influences[0] + t * influences[1]
+
+
+class PoseNet(nn.Module):
+    """U-Net that predicts the noise in a denoising step of the diffusion, with one ContextNet per upscaling MLP."""
+    def __init__(self, text_dim, pose_dim=9, dims=(512, 256, 128), feature_dim=512, time_dim=128):
+        super().__init__()
+        dim1, dim2, dim3 = dims
+        self.cloud_net = nn.Sequential(nn.Linear(1024, feature_dim), nn.LayerNorm(feature_dim), nn.GELU())
+        self.text_net = nn.Sequential(nn.Linear(text_dim, feature_dim), nn.LayerNorm(feature_dim), nn.GELU())
+        self.down1 = mlp(pose_dim, dim1, dim1)
+        self.down2 = mlp(dim1, dim2, dim2, norm=True)
+        self.down3 = mlp(dim2, dim3, dim3, norm=True)
+        self.time_nets = nn.ModuleList([mlp(time_dim, dim, dim) for dim in (dim3, dim2, dim1)])
+        self.context_nets = nn.ModuleList([ContextNet(dim, pose_dim, feature_dim) for dim in (dim3, dim2, dim1)])
+        self.up_nets = nn.ModuleList([
+            mlp(dim3 + dim2, dim2, dim2, norm=True),
+            mlp(dim2 + dim1, dim1, dim1, norm=True),
+            mlp(dim1 + pose_dim, dim1, pose_dim, norm=True),
         ])
-        self.output_layer = nn.Sequential(nn.LayerNorm(width), nn.Linear(width, pose_dim))
+        self.text_scale = math.sqrt(text_dim)
         self.register_buffer('frequencies', torch.exp(-math.log(10000) * torch.arange(time_dim // 2) / (time_dim // 2 - 1)),
                              persistent=False)
 
@@ -122,14 +158,20 @@ class PoseNet(nn.Module):
         Args:
             g: noisy pose vectors, size [B, 9]
             c: point cloud representations, size [B, 1024]
-            t: affordance texts, size [B, 512]
+            t: affordance texts, size [B, text_dim]
             context_mask: masks {0, 1} for the contexts, size [B, 1]
             _t: timesteps in (0, 1], size [B]
         """
         angles = 1000 * _t[:, None] * self.frequencies
+        time_embedding = torch.cat((angles.sin(), angles.cos()), dim=1)
         c = self.cloud_net(c * context_mask)
-        t = self.text_net(F.normalize(t, dim=1) * context_mask)
-        h = self.input_layer(torch.cat((g, angles.sin(), angles.cos(), c, t), dim=1))
-        for block in self.blocks:
-            h = h + block(h)
-        return self.output_layer(h)
+        t = self.text_net(F.normalize(t, dim=1) * self.text_scale * context_mask)
+
+        down1 = self.down1(g)
+        down2 = self.down2(down1)
+        h = self.down3(down2)
+        for time_net, context_net, up_net, skip in zip(self.time_nets, self.context_nets, self.up_nets, (down2, down1, g)):
+            time = time_net(time_embedding)
+            context = context_net(g, c, t, time)
+            h = up_net(torch.cat((h * context + time, skip), dim=1))
+        return h
